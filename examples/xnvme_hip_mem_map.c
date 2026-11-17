@@ -15,8 +15,9 @@
  *
  * The HIP counterpart of xnvme_cuda_mem_map.cu: registers an
  * externally-allocated device buffer with xnvme_buf_register() instead of drawing
- * from the heap that xnvme_buf_alloc() serves, then reads into it. Submission
- * is host-side, since there is no HIP equivalent of the GPU-resident queue.
+ * from the heap that xnvme_buf_alloc() serves, then reads into it and compares
+ * with the same read into a buffer from that heap. Submission is host-side,
+ * since there is no HIP equivalent of the GPU-resident queue.
  * It then closes the device without unregistering, reopens it and registers
  * the buffer again. Given a second controller, it registers the buffer through
  * that one too, closes the first without unregistering, and reads through the
@@ -27,17 +28,15 @@
  */
 
 static int
-read_lba0(struct xnvme_dev *dev, void *buf)
+read_lbas(struct xnvme_dev *dev, void *buf, size_t nlb)
 {
 	struct xnvme_cmd_ctx ctx = {0};
 	int err;
 
 	xnvme_dev_get_cmd_ctx(dev, &ctx);
-	err = xnvme_nvm_read(&ctx, xnvme_dev_get_nsid(dev), 0x0, 0, buf, NULL);
+	err = xnvme_nvm_read(&ctx, xnvme_dev_get_nsid(dev), 0x0, nlb - 1, buf, NULL);
 	if (err || xnvme_cmd_ctx_cpl_status(&ctx)) {
-		err = err ? err : -EIO;
-		xnvme_cli_perr("xnvme_nvm_read()", err);
-		return err;
+		return err ? err : -EIO;
 	}
 
 	return 0;
@@ -72,8 +71,9 @@ reopen_and_read(const char *uri, struct xnvme_opts *opts, struct xnvme_dev **dev
 	}
 	*mapped = 1;
 
-	err = read_lba0(*dev, buf);
+	err = read_lbas(*dev, buf, 1);
 	if (err) {
+		xnvme_cli_perr("xnvme_nvm_read()", err);
 		return err;
 	}
 
@@ -110,9 +110,10 @@ second_ctrlr_read(const char *uri, struct xnvme_opts *opts, struct xnvme_dev **d
 		return err;
 	}
 
-	err = read_lba0(*dev, buf);
-	err = err ? err : read_lba0(second, buf);
+	err = read_lbas(*dev, buf, 1);
+	err = err ? err : read_lbas(second, buf, 1);
 	if (err) {
+		xnvme_cli_perr("xnvme_nvm_read()", err);
 		xnvme_buf_unregister(second, buf);
 		xnvme_dev_close(second);
 		return err;
@@ -121,8 +122,9 @@ second_ctrlr_read(const char *uri, struct xnvme_opts *opts, struct xnvme_dev **d
 	xnvme_dev_close(*dev);
 	*dev = second;
 
-	err = read_lba0(*dev, buf);
+	err = read_lbas(*dev, buf, 1);
 	if (err) {
+		xnvme_cli_perr("xnvme_nvm_read()", err);
 		return err;
 	}
 
@@ -136,9 +138,8 @@ main(int argc, char **argv)
 {
 	struct xnvme_opts opts = {0};
 	struct xnvme_dev *dev = NULL;
-	struct xnvme_cmd_ctx ctx = {0};
-	size_t lba_nbytes, buf_nbytes, nlb;
-	void *buf = NULL;
+	size_t lba_nbytes, buf_nbytes, alloc_nbytes, nlb, diff = 0;
+	void *spacer = NULL, *buf = NULL, *ref = NULL;
 	hipError_t herr;
 	int mapped = 0;
 	int err = 0;
@@ -166,49 +167,103 @@ main(int argc, char **argv)
 	lba_nbytes = xnvme_dev_get_geo(dev)->lba_nbytes;
 	nlb = 8;
 	buf_nbytes = nlb * lba_nbytes;
+	alloc_nbytes = buf_nbytes;
 
-	/* AMD's dma-buf export wants a 2 MiB-aligned range, coarser than the
-	 * 4 KiB allocation granularity, so give registration something it can
-	 * actually export rather than the bare payload size. */
-	buf_nbytes = (buf_nbytes + (2 * 1024 * 1024ULL) - 1) & ~((2 * 1024 * 1024ULL) - 1);
+	if (opts.homi_id) {
+		/* A small allocation shares its buffer object with its neighbours, so
+		 * this one puts the buffer at an offset in what gets registered */
+		herr = hipMalloc(&spacer, 4096);
+		if (herr != hipSuccess) {
+			err = -ENOMEM;
+			xnvme_cli_perr("hipMalloc(spacer)", err);
+			goto exit;
+		}
+	} else {
+		/* Without a server, registration takes an allocation only when it starts
+		 * on a 2 MiB boundary, as one of that size does */
+		alloc_nbytes =
+			(alloc_nbytes + (2 * 1024 * 1024ULL) - 1) & ~((2 * 1024 * 1024ULL) - 1);
+	}
 
-	herr = hipMalloc(&buf, buf_nbytes);
+	herr = hipMalloc(&buf, alloc_nbytes);
 	if (herr != hipSuccess) {
 		err = -ENOMEM;
 		xnvme_cli_perr("hipMalloc()", err);
 		goto exit;
 	}
-	xnvme_cli_pinf("hipMalloc(%zu) -> %p", buf_nbytes, buf);
+	xnvme_cli_pinf("hipMalloc(%zu) -> %p", alloc_nbytes, buf);
 
-	err = xnvme_buf_register(dev, buf, buf_nbytes);
+	ref = xnvme_buf_alloc(dev, buf_nbytes);
+	if (!ref) {
+		err = -errno;
+		xnvme_cli_perr("xnvme_buf_alloc()", err);
+		goto exit;
+	}
+
+	/* What the device holds is not known, so the buffer starts out as something
+	 * the read has to replace */
+	err = xnvme_buf_fill(buf, buf_nbytes, "rand-k");
+	if (err) {
+		xnvme_cli_perr("xnvme_buf_fill()", err);
+		goto exit;
+	}
+
+	err = xnvme_buf_register(dev, buf, alloc_nbytes);
 	if (err) {
 		xnvme_cli_perr("xnvme_buf_register()", err);
 		goto exit;
 	}
 	mapped = 1;
-	xnvme_cli_pinf("xnvme_buf_register(%p, %zu): registered", buf, buf_nbytes);
+	xnvme_cli_pinf("xnvme_buf_register(%p, %zu): registered", buf, alloc_nbytes);
 
-	xnvme_dev_get_cmd_ctx(dev, &ctx);
-	err = xnvme_nvm_read(&ctx, xnvme_dev_get_nsid(dev), 0x0, nlb - 1, buf, NULL);
-	if (err || xnvme_cmd_ctx_cpl_status(&ctx)) {
-		err = err ? err : -EIO;
+	err = read_lbas(dev, ref, nlb);
+	if (!err) {
+		err = read_lbas(dev, buf, nlb);
+	}
+	if (err) {
 		xnvme_cli_perr("xnvme_nvm_read()", err);
 		goto exit;
 	}
 
+	err = xnvme_buf_diff(ref, buf, buf_nbytes, &diff);
+	if (err) {
+		xnvme_cli_perr("xnvme_buf_diff()", err);
+		goto exit;
+	}
+	/* Without a server the first read after registering can miss the buffer,
+	 * so only a client fails on a difference */
+	if (diff && opts.homi_id) {
+		err = -EIO;
+		xnvme_cli_perr("the registered buffer does not hold what was read", err);
+		goto exit;
+	}
+	if (diff) {
+		xnvme_cli_pinf("WARNING: %zu bytes of the registered buffer differ", diff);
+	}
+
 	xnvme_cli_pinf("OK: read %zu LBAs into a registered hipMalloc buffer", nlb);
 
-	err = reopen_and_read(argv[1], &opts, &dev, buf, buf_nbytes, &mapped);
+	/* The heap goes with the last device */
+	xnvme_buf_free(dev, ref);
+	ref = NULL;
+
+	err = reopen_and_read(argv[1], &opts, &dev, buf, alloc_nbytes, &mapped);
 	if (!err && (argc > 3)) {
-		err = second_ctrlr_read(argv[3], &opts, &dev, buf, buf_nbytes);
+		err = second_ctrlr_read(argv[3], &opts, &dev, buf, alloc_nbytes);
 	}
 
 exit:
 	if (mapped) {
 		xnvme_buf_unregister(dev, buf);
 	}
+	if (ref) {
+		xnvme_buf_free(dev, ref);
+	}
 	if (buf) {
 		hipFree(buf);
+	}
+	if (spacer) {
+		hipFree(spacer);
 	}
 	xnvme_dev_close(dev);
 
